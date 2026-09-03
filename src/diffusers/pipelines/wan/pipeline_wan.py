@@ -29,6 +29,8 @@ from ...video_processor import VideoProcessor
 from ..pipeline_utils import DiffusionPipeline
 from .pipeline_output import WanPipelineOutput
 
+import os
+
 
 if is_torch_xla_available():
     import torch_xla.core.xla_model as xm
@@ -563,7 +565,7 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
             boundary_timestep = self.config.boundary_ratio * self.scheduler.config.num_train_timesteps
         else:
             boundary_timestep = None
-
+        
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in enumerate(timesteps):
                 if self.interrupt:
@@ -589,24 +591,49 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
                 else:
                     timestep = t.expand(latents.shape[0])
 
+                # import ipdb
+                # ipdb.set_trace()
+                # 这里会跳转到定义的parallelize_transformer中运行
                 with current_model.cache_context("cond"):
-                    noise_pred = current_model(
-                        hidden_states=latent_model_input,
-                        timestep=timestep,
-                        encoder_hidden_states=prompt_embeds,
-                        attention_kwargs=attention_kwargs,
-                        return_dict=False,
-                    )[0]
-
-                if self.do_classifier_free_guidance:
-                    with current_model.cache_context("uncond"):
-                        noise_uncond = current_model(
+                    if os.getenv("COLLECTKVINFO", "0") == "0" and os.getenv("COLLECTATTNSCORE", "0") == "0":
+                        noise_pred = current_model(
                             hidden_states=latent_model_input,
                             timestep=timestep,
-                            encoder_hidden_states=negative_prompt_embeds,
+                            encoder_hidden_states=prompt_embeds,
                             attention_kwargs=attention_kwargs,
                             return_dict=False,
                         )[0]
+                    else:
+                        noise_pred = current_model(
+                            hidden_states=latent_model_input,
+                            timestep=timestep,
+                            encoder_hidden_states=prompt_embeds,
+                            attention_kwargs=attention_kwargs,
+                            return_dict=False,
+                            timestep_idx=i,
+                            is_cond=True,
+                        )[0]
+
+                if self.do_classifier_free_guidance:
+                    with current_model.cache_context("uncond"):
+                        if os.getenv("COLLECTKVINFO", "0") == "0" and os.getenv("COLLECTATTNSCORE", "0") == "0":
+                            noise_uncond = current_model(
+                                hidden_states=latent_model_input,
+                                timestep=timestep,
+                                encoder_hidden_states=negative_prompt_embeds,
+                                attention_kwargs=attention_kwargs,
+                                return_dict=False,
+                            )[0]
+                        else:
+                            noise_uncond = current_model(
+                                hidden_states=latent_model_input,
+                                timestep=timestep,
+                                encoder_hidden_states=negative_prompt_embeds,
+                                attention_kwargs=attention_kwargs,
+                                return_dict=False,
+                                timestep_idx=i,
+                                is_cond=False,
+                            )[0]
                     noise_pred = noise_uncond + current_guidance_scale * (noise_pred - noise_uncond)
 
                 # compute the previous noisy sample x_t -> x_t-1
@@ -646,7 +673,7 @@ class WanPipeline(DiffusionPipeline, WanLoraLoaderMixin):
             video = self.video_processor.postprocess_video(video, output_type=output_type)
         else:
             video = latents
-
+        
         # Offload all models
         self.maybe_free_model_hooks()
 

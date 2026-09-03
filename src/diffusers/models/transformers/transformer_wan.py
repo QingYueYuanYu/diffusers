@@ -12,8 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import atexit
+import json
 import math
+import os
+import tempfile
+import zipfile
 from typing import Any, Dict, Optional, Tuple, Union
+from xml.sax.saxutils import escape
 
 import torch
 import torch.nn as nn
@@ -32,9 +38,738 @@ from ..modeling_outputs import Transformer2DModelOutput
 from ..modeling_utils import ModelMixin
 from ..normalization import FP32LayerNorm
 
-
 logger = logging.get_logger(__name__)  # pylint: disable=invalid-name
 
+_KVINFO_DISABLED_CONFIGS = set()
+_ATTNSCORE_VALUE_STORES: Dict[str, Dict[str, Dict[str, Any]]] = {}
+_ATTNSCORE_DIRTY_FILES = set()
+_ATTNSCORE_FLUSH_COUNTS: Dict[str, int] = {}
+_ATTNSCORE_ATEXIT_REGISTERED = False
+_KVINFO_COMPRESSION_METADATA_WRITTEN = set()
+
+
+def _mean_cosine_similarity(x: torch.Tensor, y: torch.Tensor) -> float:
+    if x.shape != y.shape:
+        return -1.0
+    x_v = x.float().reshape(-1, x.shape[-1])
+    y_v = y.float().reshape(-1, y.shape[-1])
+    return float(F.cosine_similarity(x_v, y_v, dim=-1).mean().item())
+
+
+def _get_kvinfo_pool_size() -> int:
+    pool_size = _get_int_env("KVINFO_POOL_SIZE", 1)
+    if pool_size < 1:
+        logger.warning("Invalid KVINFO_POOL_SIZE=%d, fallback to 1", pool_size)
+        return 1
+    return pool_size
+
+
+def _resolve_kvinfo_pool_dim(dim_spec: str, ndim: int) -> int:
+    normalized = dim_spec.strip().lower()
+    if normalized in {"last", "dim", "hidden", "hidden_dim", "head_dim"}:
+        dim = -1
+    elif normalized in {"seq", "sequence", "token", "tokens"}:
+        dim = 1
+    elif normalized in {"head", "heads"}:
+        dim = 2
+    else:
+        try:
+            dim = int(normalized)
+        except ValueError as exc:
+            raise ValueError(f"invalid KVINFO_POOL_DIM={dim_spec!r}") from exc
+
+    if dim < 0:
+        dim += ndim
+    if dim < 0 or dim >= ndim:
+        raise ValueError(f"KVINFO_POOL_DIM={dim_spec!r} is out of range for tensor ndim={ndim}")
+    return dim
+
+
+def _mean_pool_tensor_dim(tensor: torch.Tensor, dim: int, pool_size: int) -> torch.Tensor:
+    if pool_size <= 1 or tensor.ndim == 0:
+        return tensor
+
+    length = tensor.shape[dim]
+    if length <= 1:
+        return tensor
+
+    moved = tensor.movedim(dim, -1)
+    remainder = length % pool_size
+    if remainder:
+        moved = F.pad(moved, (0, pool_size - remainder))
+
+    pooled_len = moved.shape[-1] // pool_size
+    viewed = moved.reshape(*moved.shape[:-1], pooled_len, pool_size)
+    pooled = viewed.float().mean(dim=-1)
+    if remainder:
+        pooled[..., -1] = viewed[..., -1, :remainder].float().mean(dim=-1)
+
+    return pooled.to(dtype=tensor.dtype).movedim(-1, dim)
+
+
+def _compress_kvinfo_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    pool_size = _get_kvinfo_pool_size()
+    if pool_size <= 1:
+        return tensor
+
+    dim_spec = os.getenv("KVINFO_POOL_DIM", "-1")
+    try:
+        dim = _resolve_kvinfo_pool_dim(dim_spec, tensor.ndim)
+    except ValueError as exc:
+        logger.warning("%s; skip KVINFO average pooling", exc)
+        return tensor
+
+    return _mean_pool_tensor_dim(tensor, dim, pool_size)
+
+
+def _write_kvinfo_compression_metadata(save_dir: str) -> None:
+    pool_size = _get_kvinfo_pool_size()
+    if pool_size <= 1 or save_dir in _KVINFO_COMPRESSION_METADATA_WRITTEN:
+        return
+
+    metadata = {
+        "mode": "mean_pool",
+        "pool_size": pool_size,
+        "pool_dim": os.getenv("KVINFO_POOL_DIM", "-1"),
+        "note": (
+            "Compression is applied before saving KV/hidden-state tensors. "
+            "For Wan KV tensors, dim=-1 is head_dim; for hiddenstates, dim=-1 is hidden_dim."
+        ),
+    }
+    metadata_path = os.path.join(save_dir, "kvinfo_compression.json")
+    tmp_path = f"{metadata_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+        f.write("\n")
+    os.replace(tmp_path, metadata_path)
+    _KVINFO_COMPRESSION_METADATA_WRITTEN.add(save_dir)
+
+
+# 这里是根据相似度进行保存
+def _maybe_save_kv_tensor(
+    tensor: torch.Tensor,
+    save_dir: str,
+    kind: str,
+    timestep_idx: int,
+    block_idx: int,
+    cond_tag: str,
+    kvinfo_dir: str,
+) -> None:
+    config_key = (kvinfo_dir, cond_tag, block_idx, kind)
+    if config_key in _KVINFO_DISABLED_CONFIGS:
+        return
+
+    current_path = os.path.join(save_dir, f"{kind}_t{timestep_idx}_b{block_idx}_{cond_tag}.pt")
+    tensor_cpu = _compress_kvinfo_tensor(tensor.detach()).cpu()
+
+    if timestep_idx == 0:
+        torch.save(tensor_cpu, current_path)
+        return
+
+    prev_path = os.path.join(save_dir, f"{kind}_t{timestep_idx - 1}_b{block_idx}_{cond_tag}.pt")
+    if not os.path.exists(prev_path):
+        torch.save(tensor_cpu, current_path)
+        return
+
+    prev_tensor = torch.load(prev_path, map_location="cpu")
+    # 相似度这里暂时修改为0.95
+    if _mean_cosine_similarity(prev_tensor, tensor_cpu) > 0.95:
+        _KVINFO_DISABLED_CONFIGS.add(config_key)
+        return
+
+    torch.save(tensor_cpu, current_path)
+
+# 这里根据时间步进行保存，保存前6个timestep下的结果(因为预测前五个的话需要六个数据)
+def _maybe_save_kv_tensor2(
+    tensor: torch.Tensor,
+    save_dir: str,
+    kind: str,
+    timestep_idx: int,
+    block_idx: int,
+    cond_tag: str,
+    kvinfo_dir: str,
+) -> None:
+
+    current_path = os.path.join(save_dir, f"{kind}_t{timestep_idx}_b{block_idx}_{cond_tag}.pt")
+    tensor_cpu = _compress_kvinfo_tensor(tensor.detach()).cpu()
+
+    # if timestep_idx < 6:
+    #     torch.save(tensor_cpu, current_path)
+    #     return 
+    # 这里暂时五十步都保存
+    torch.save(tensor_cpu, current_path)
+
+
+def _get_kvinfo_save_dir() -> tuple[str, str]:
+    kvinfo_root = os.getenv("KVINFO_ROOT", "/mnt/nas/nas_192.168.7.2/lyz/xdit_self/results/kvinfo")
+    kvinfo_dir = os.getenv("KVINFODIR", "default")
+    save_dir = os.path.join(kvinfo_root, kvinfo_dir)
+    os.makedirs(save_dir, exist_ok=True)
+    _write_kvinfo_compression_metadata(save_dir)
+    return save_dir, kvinfo_dir
+
+
+def _collect_attnscore_enabled() -> bool:
+    return os.getenv("COLLECTATTNSCORE", "0") == "1"
+
+
+def _get_int_env(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        return int(value)
+    except ValueError:
+        logger.warning("Invalid integer env %s=%s, fallback to %d", name, value, default)
+        return default
+
+
+def _build_heatmap_ticks(size: int) -> tuple[list[int], list[str]]:
+    if size <= 12:
+        step = 1
+    elif size <= 24:
+        step = 2
+    else:
+        step = max(1, math.ceil(size / 12))
+
+    positions = list(range(0, size, step))
+    labels = [str(idx) for idx in positions]
+    return positions, labels
+
+
+def _save_heatmap(
+    matrix: torch.Tensor,
+    save_path: str,
+    *,
+    title: str,
+    xlabel: str,
+    ylabel: str,
+    vmin: Optional[float] = None,
+    vmax: Optional[float] = None,
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    matrix_cpu = matrix.detach().float().cpu()
+    fig_width = max(6.0, min(14.0, 0.6 * matrix_cpu.shape[1] + 2.0))
+    fig_height = max(5.0, min(14.0, 0.6 * matrix_cpu.shape[0] + 2.0))
+
+    fig, ax = plt.subplots(figsize=(fig_width, fig_height), dpi=160)
+    image = ax.imshow(matrix_cpu.numpy(), cmap="viridis", aspect="auto", vmin=vmin, vmax=vmax)
+
+    x_positions, x_labels = _build_heatmap_ticks(matrix_cpu.shape[1])
+    y_positions, y_labels = _build_heatmap_ticks(matrix_cpu.shape[0])
+    ax.set_xticks(x_positions)
+    ax.set_xticklabels(x_labels, rotation=90 if len(x_positions) > 10 else 0)
+    ax.set_yticks(y_positions)
+    ax.set_yticklabels(y_labels)
+
+    ax.set_xticks([idx - 0.5 for idx in range(matrix_cpu.shape[1] + 1)], minor=True)
+    ax.set_yticks([idx - 0.5 for idx in range(matrix_cpu.shape[0] + 1)], minor=True)
+    ax.grid(which="minor", color="white", linestyle="-", linewidth=0.3, alpha=0.35)
+    ax.tick_params(which="minor", bottom=False, left=False)
+
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title)
+    fig.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+    fig.tight_layout()
+    fig.savefig(save_path)
+    plt.close(fig)
+
+
+def _flush_attnscore_value_file(save_path: str) -> None:
+    store = _ATTNSCORE_VALUE_STORES.get(save_path)
+    if store is None or save_path not in _ATTNSCORE_DIRTY_FILES:
+        return
+
+    tmp_path = f"{save_path}.tmp"
+    suffix = os.path.splitext(save_path)[1].lower()
+    if suffix == ".xlsx":
+        _write_attnscore_excel_file(tmp_path, store)
+    elif suffix in {".txt", ".tsv"}:
+        _write_attnscore_text_file(tmp_path, store)
+    else:
+        payload = {
+            "format": "wan_attnscore_v1",
+            "entries": store,
+        }
+        torch.save(payload, tmp_path)
+    os.replace(tmp_path, save_path)
+    _ATTNSCORE_DIRTY_FILES.discard(save_path)
+
+
+def _flush_all_attnscore_value_files() -> None:
+    for save_path in list(_ATTNSCORE_DIRTY_FILES):
+        try:
+            _flush_attnscore_value_file(save_path)
+        except Exception as exc:
+            logger.warning("Failed to flush attention score values to %s: %s", save_path, exc)
+
+
+def _ensure_attnscore_atexit_hook() -> None:
+    global _ATTNSCORE_ATEXIT_REGISTERED
+    if _ATTNSCORE_ATEXIT_REGISTERED:
+        return
+    atexit.register(_flush_all_attnscore_value_files)
+    _ATTNSCORE_ATEXIT_REGISTERED = True
+
+
+def _record_attnscore_values(
+    frame_scores: torch.Tensor,
+    frame_similarity: torch.Tensor,
+    save_dir: str,
+    *,
+    timestep_idx: int,
+    block_idx: int,
+    cond_tag: str,
+) -> None:
+    _ensure_attnscore_atexit_hook()
+
+    value_file_name = os.getenv("ATTNSCORE_VALUE_FILE", "attnscore_values.xlsx")
+    save_path = os.path.join(save_dir, value_file_name)
+    entry_key = f"t{timestep_idx:04d}_b{block_idx:03d}_{cond_tag}"
+
+    store = _ATTNSCORE_VALUE_STORES.setdefault(save_path, {})
+    store[entry_key] = {
+        "timestep_idx": timestep_idx,
+        "block_idx": block_idx,
+        "cond_tag": cond_tag,
+        "frame_scores": frame_scores.detach().cpu(),
+        "frame_similarity": frame_similarity.detach().cpu(),
+    }
+    _ATTNSCORE_DIRTY_FILES.add(save_path)
+
+    flush_interval = max(1, _get_int_env("ATTNSCORE_FLUSH_INTERVAL", 2048))
+    _ATTNSCORE_FLUSH_COUNTS[save_path] = _ATTNSCORE_FLUSH_COUNTS.get(save_path, 0) + 1
+    if _ATTNSCORE_FLUSH_COUNTS[save_path] % flush_interval == 0:
+        _flush_attnscore_value_file(save_path)
+
+
+def _excel_column_name(index: int) -> str:
+    result = []
+    while index > 0:
+        index, remainder = divmod(index - 1, 26)
+        result.append(chr(ord("A") + remainder))
+    return "".join(reversed(result))
+
+
+def _write_excel_sheet_xml(sheet_path: str, rows: list[list[Union[str, int, float]]]) -> None:
+    with open(sheet_path, "w", encoding="utf-8") as f:
+        f.write('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+        f.write(
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            "<sheetData>"
+        )
+        for row_idx, row in enumerate(rows, start=1):
+            f.write(f'<row r="{row_idx}">')
+            for col_idx, value in enumerate(row, start=1):
+                if value is None or value == "":
+                    continue
+                cell_ref = f"{_excel_column_name(col_idx)}{row_idx}"
+                if isinstance(value, str):
+                    f.write(
+                        f'<c r="{cell_ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+                    )
+                else:
+                    f.write(f'<c r="{cell_ref}"><v>{value}</v></c>')
+            f.write("</row>")
+        f.write("</sheetData></worksheet>")
+
+
+def _build_frame_block_ranges(num_frames: int, num_blocks: int) -> list[tuple[int, int]]:
+    if num_frames <= 0:
+        return []
+
+    num_blocks = max(1, min(num_blocks, num_frames))
+    base_size, remainder = divmod(num_frames, num_blocks)
+    ranges = []
+    start = 0
+    for block_idx in range(num_blocks):
+        block_size = base_size + (1 if block_idx < remainder else 0)
+        end = start + block_size
+        ranges.append((start, end))
+        start = end
+    return ranges
+
+
+def _compute_prefix_block_stats(
+    frame_scores: torch.Tensor,
+    *,
+    num_blocks: int,
+) -> tuple[list[dict[str, Union[int, float]]], float, float, float]:
+    num_query_frames, num_key_frames = frame_scores.shape
+    block_ranges = _build_frame_block_ranges(num_query_frames, num_blocks)
+    if not block_ranges:
+        return [], 0.0, 0.0, 0.0
+
+    query_frame_to_block = {}
+    for block_idx, (start, end) in enumerate(block_ranges):
+        for frame_idx in range(start, end):
+            query_frame_to_block[frame_idx] = block_idx
+
+    rows = []
+    prefix_means = []
+    for query_frame in range(num_query_frames):
+        prefix_end_frame = min(query_frame, num_key_frames - 1)
+        prefix_frame_count = prefix_end_frame + 1
+        prefix_scores = frame_scores[query_frame, :prefix_frame_count]
+        prefix_score_sum = float(prefix_scores.sum().item())
+        prefix_score_mean = prefix_score_sum / prefix_frame_count
+        prefix_means.append(prefix_score_mean)
+        rows.append(
+            {
+                "query_frame": query_frame,
+                "query_frame_block": query_frame_to_block[query_frame],
+                "prefix_end_frame": prefix_end_frame,
+                "prefix_frame_count": prefix_frame_count,
+                "prefix_score_sum": prefix_score_sum,
+                "prefix_score_mean": prefix_score_mean,
+            }
+        )
+
+    return rows, float(sum(prefix_means) / len(prefix_means)), float(min(prefix_means)), float(max(prefix_means))
+
+
+def _write_attnscore_excel_file(save_path: str, store: Dict[str, Dict[str, Any]]) -> None:
+    entries = sorted(
+        store.items(),
+        key=lambda item: (
+            item[1]["timestep_idx"],
+            item[1]["block_idx"],
+            item[1]["cond_tag"],
+        ),
+    )
+
+    num_frame_blocks = max(1, _get_int_env("ATTNSCORE_FRAME_BLOCKS", 4))
+    max_score_cols = max((entry["frame_scores"].shape[1] for _, entry in entries), default=0)
+    max_sim_cols = max((entry["frame_similarity"].shape[1] for _, entry in entries), default=0)
+
+    summary_rows: list[list[Union[str, int, float]]] = [
+        [
+            "entry_key",
+            "timestep_idx",
+            "block_idx",
+            "cond_tag",
+            "num_query_frames",
+            "num_key_frames",
+            "num_frame_blocks",
+            "prefix_score_mean_over_queries",
+            "prefix_score_min",
+            "prefix_score_max",
+        ]
+    ]
+    score_rows: list[list[Union[str, int, float]]] = [
+        ["entry_key", "timestep_idx", "block_idx", "cond_tag", "query_frame"]
+        + [f"kv_frame_{idx}" for idx in range(max_score_cols)]
+    ]
+    sim_rows: list[list[Union[str, int, float]]] = [
+        ["entry_key", "timestep_idx", "block_idx", "cond_tag", "query_frame"]
+        + [f"sim_frame_{idx}" for idx in range(max_sim_cols)]
+    ]
+    prefix_rows: list[list[Union[str, int, float]]] = [
+        [
+            "entry_key",
+            "timestep_idx",
+            "block_idx",
+            "cond_tag",
+            "query_frame",
+            "query_frame_block",
+            "prefix_end_frame",
+            "prefix_frame_count",
+            "prefix_score_sum",
+            "prefix_score_mean",
+        ]
+    ]
+
+    for entry_key, entry in entries:
+        frame_scores = entry["frame_scores"]
+        frame_similarity = entry["frame_similarity"]
+        prefix_stats, prefix_mean_all, prefix_min, prefix_max = _compute_prefix_block_stats(
+            frame_scores, num_blocks=num_frame_blocks
+        )
+        summary_rows.append(
+            [
+                entry_key,
+                entry["timestep_idx"],
+                entry["block_idx"],
+                entry["cond_tag"],
+                frame_scores.shape[0],
+                frame_scores.shape[1],
+                num_frame_blocks,
+                prefix_mean_all,
+                prefix_min,
+                prefix_max,
+            ]
+        )
+
+        for query_idx in range(frame_scores.shape[0]):
+            score_rows.append(
+                [
+                    entry_key,
+                    entry["timestep_idx"],
+                    entry["block_idx"],
+                    entry["cond_tag"],
+                    query_idx,
+                ]
+                + frame_scores[query_idx].tolist()
+            )
+
+        for query_idx in range(frame_similarity.shape[0]):
+            sim_rows.append(
+                [
+                    entry_key,
+                    entry["timestep_idx"],
+                    entry["block_idx"],
+                    entry["cond_tag"],
+                    query_idx,
+                ]
+                + frame_similarity[query_idx].tolist()
+            )
+
+        for row in prefix_stats:
+            prefix_rows.append(
+                [
+                    entry_key,
+                    entry["timestep_idx"],
+                    entry["block_idx"],
+                    entry["cond_tag"],
+                    row["query_frame"],
+                    row["query_frame_block"],
+                    row["prefix_end_frame"],
+                    row["prefix_frame_count"],
+                    row["prefix_score_sum"],
+                    row["prefix_score_mean"],
+                ]
+            )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        summary_xml = os.path.join(tmp_dir, "sheet1.xml")
+        score_xml = os.path.join(tmp_dir, "sheet2.xml")
+        sim_xml = os.path.join(tmp_dir, "sheet3.xml")
+        prefix_xml = os.path.join(tmp_dir, "sheet4.xml")
+
+        _write_excel_sheet_xml(summary_xml, summary_rows)
+        _write_excel_sheet_xml(score_xml, score_rows)
+        _write_excel_sheet_xml(sim_xml, sim_rows)
+        _write_excel_sheet_xml(prefix_xml, prefix_rows)
+
+        with zipfile.ZipFile(save_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "[Content_Types].xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                    '<Default Extension="xml" ContentType="application/xml"/>'
+                    '<Override PartName="/xl/workbook.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                    '<Override PartName="/xl/worksheets/sheet1.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                    '<Override PartName="/xl/worksheets/sheet2.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                    '<Override PartName="/xl/worksheets/sheet3.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                    '<Override PartName="/xl/worksheets/sheet4.xml" '
+                    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                    "</Types>"
+                ),
+            )
+            zf.writestr(
+                "_rels/.rels",
+                (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+                    'Target="xl/workbook.xml"/>'
+                    "</Relationships>"
+                ),
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    "<sheets>"
+                    '<sheet name="summary" sheetId="1" r:id="rId1"/>'
+                    '<sheet name="frame_scores" sheetId="2" r:id="rId2"/>'
+                    '<sheet name="frame_similarity" sheetId="3" r:id="rId3"/>'
+                    '<sheet name="prefix_block_stats" sheetId="4" r:id="rId4"/>'
+                    "</sheets></workbook>"
+                ),
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                    'Target="worksheets/sheet1.xml"/>'
+                    '<Relationship Id="rId2" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                    'Target="worksheets/sheet2.xml"/>'
+                    '<Relationship Id="rId3" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                    'Target="worksheets/sheet3.xml"/>'
+                    '<Relationship Id="rId4" '
+                    'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                    'Target="worksheets/sheet4.xml"/>'
+                    "</Relationships>"
+                ),
+            )
+            zf.write(summary_xml, arcname="xl/worksheets/sheet1.xml")
+            zf.write(score_xml, arcname="xl/worksheets/sheet2.xml")
+            zf.write(sim_xml, arcname="xl/worksheets/sheet3.xml")
+            zf.write(prefix_xml, arcname="xl/worksheets/sheet4.xml")
+
+
+def _write_attnscore_text_file(save_path: str, store: Dict[str, Dict[str, Any]]) -> None:
+    entries = sorted(
+        store.items(),
+        key=lambda item: (
+            item[1]["timestep_idx"],
+            item[1]["block_idx"],
+            item[1]["cond_tag"],
+        ),
+    )
+    num_frame_blocks = max(1, _get_int_env("ATTNSCORE_FRAME_BLOCKS", 4))
+
+    with open(save_path, "w", encoding="utf-8") as f:
+        for entry_key, entry in entries:
+            prefix_stats, prefix_mean_all, prefix_min, prefix_max = _compute_prefix_block_stats(
+                entry["frame_scores"], num_blocks=num_frame_blocks
+            )
+            f.write(
+                f"{entry_key}\ttimestep={entry['timestep_idx']}\tblock={entry['block_idx']}\tcond={entry['cond_tag']}\n"
+            )
+            f.write(
+                "prefix_summary\t"
+                f"num_frame_blocks={num_frame_blocks}\t"
+                f"prefix_score_mean_over_queries={prefix_mean_all:.8f}\t"
+                f"prefix_score_min={prefix_min:.8f}\t"
+                f"prefix_score_max={prefix_max:.8f}\n"
+            )
+            f.write("frame_scores\n")
+            for row in entry["frame_scores"].tolist():
+                f.write("\t".join(f"{value:.8f}" for value in row) + "\n")
+            f.write("frame_similarity\n")
+            for row in entry["frame_similarity"].tolist():
+                f.write("\t".join(f"{value:.8f}" for value in row) + "\n")
+            f.write("prefix_block_stats\n")
+            for row in prefix_stats:
+                f.write(
+                    "\t".join(
+                        [
+                            f"query_frame={row['query_frame']}",
+                            f"query_frame_block={row['query_frame_block']}",
+                            f"prefix_end_frame={row['prefix_end_frame']}",
+                            f"prefix_frame_count={row['prefix_frame_count']}",
+                            f"prefix_score_sum={row['prefix_score_sum']:.8f}",
+                            f"prefix_score_mean={row['prefix_score_mean']:.8f}",
+                        ]
+                    )
+                    + "\n"
+                )
+            f.write("\n")
+
+
+def _maybe_save_attnscore_heatmaps(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    *,
+    timestep_idx: int,
+    block_idx: int,
+    is_cond: bool,
+    tokens_per_frame: Optional[int],
+) -> None:
+    if not _collect_attnscore_enabled():
+        return
+    if timestep_idx < 0 or block_idx < 0:
+        return
+    if tokens_per_frame is None or tokens_per_frame <= 0:
+        return
+
+    max_timesteps = _get_int_env("ATTNSCORE_MAX_TIMESTEPS", 50)
+    if max_timesteps >= 0 and timestep_idx >= max_timesteps:
+        return
+
+    if query.shape[1] % tokens_per_frame != 0 or key.shape[1] % tokens_per_frame != 0:
+        logger.warning(
+            "Skip attention score dump at t=%d b=%d due to non-divisible seq len (query=%d key=%d tokens_per_frame=%d)",
+            timestep_idx,
+            block_idx,
+            query.shape[1],
+            key.shape[1],
+            tokens_per_frame,
+        )
+        return
+
+    query_frames = query.shape[1] // tokens_per_frame
+    key_frames = key.shape[1] // tokens_per_frame
+    if query_frames <= 1 or key_frames <= 1:
+        return
+
+    head_dim = query.shape[-1]
+    query_frame = query.detach().float().reshape(
+        query.shape[0], query_frames, tokens_per_frame, query.shape[2], head_dim
+    )
+    key_frame = key.detach().float().reshape(
+        key.shape[0], key_frames, tokens_per_frame, key.shape[2], head_dim
+    )
+
+    query_frame = query_frame.mean(dim=2).permute(0, 2, 1, 3).contiguous()
+    key_frame = key_frame.mean(dim=2).permute(0, 2, 1, 3).contiguous()
+
+    frame_logits = torch.matmul(query_frame, key_frame.transpose(-1, -2)) / math.sqrt(head_dim)
+    frame_scores = torch.softmax(frame_logits, dim=-1).mean(dim=(0, 1)).cpu()
+
+    normalized_scores = F.normalize(frame_scores, dim=-1)
+    frame_similarity = normalized_scores @ normalized_scores.transpose(0, 1)
+    frame_similarity = frame_similarity.clamp(-1.0, 1.0).cpu()
+
+    attnscore_root = os.getenv(
+        "ATTNSCORE_ROOT",
+        os.getenv("KVINFO_ROOT", os.path.join(os.getcwd(), "results", "attnscore")),
+    )
+    attnscore_dir = os.getenv("ATTNSCOREDIR", os.getenv("KVINFODIR", "default"))
+    save_dir = os.path.join(attnscore_root, attnscore_dir)
+    os.makedirs(save_dir, exist_ok=True)
+
+    cond_tag = "cond" if is_cond else "uncond"
+    pp_rank = 0
+    file_stem = f"attnscore_t{timestep_idx}_b{block_idx}_rank{pp_rank}_{cond_tag}"
+    title_suffix = f"t={timestep_idx} block={block_idx} rank={pp_rank} {cond_tag}"
+
+    _record_attnscore_values(
+        frame_scores,
+        frame_similarity,
+        save_dir,
+        timestep_idx=timestep_idx,
+        block_idx=block_idx,
+        cond_tag=cond_tag,
+    )
+
+    _save_heatmap(
+        frame_scores,
+        os.path.join(save_dir, f"{file_stem}_frame_scores.png"),
+        title=f"Wan Self-Attn Frame Scores | {title_suffix}",
+        xlabel="Key/Value Frame",
+        ylabel="Query Frame",
+        vmin=0.0,
+        vmax=1.0,
+    )
+    _save_heatmap(
+        frame_similarity,
+        os.path.join(save_dir, f"{file_stem}_frame_similarity.png"),
+        title=f"Wan Self-Attn Frame Similarity | {title_suffix}",
+        xlabel="Query Frame",
+        ylabel="Query Frame",
+        vmin=-1.0,
+        vmax=1.0,
+    )
 
 def _get_qkv_projections(attn: "WanAttention", hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor):
     # encoder_hidden_states is only passed for cross-attention
@@ -82,6 +817,10 @@ class WanAttnProcessor:
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        timestep_idx = -1,
+        block_idx = -1,
+        is_cond = True,
+        tokens_per_frame: Optional[int] = None,
     ) -> torch.Tensor:
         encoder_hidden_states_img = None
         if attn.add_k_proj is not None:
@@ -95,6 +834,8 @@ class WanAttnProcessor:
         query = attn.norm_q(query)
         key = attn.norm_k(key)
 
+        # print(f"Check Key Shape there: {key.shape}")
+        
         query = query.unflatten(2, (attn.heads, -1))
         key = key.unflatten(2, (attn.heads, -1))
         value = value.unflatten(2, (attn.heads, -1))
@@ -117,6 +858,8 @@ class WanAttnProcessor:
             query = apply_rotary_emb(query, *rotary_emb)
             key = apply_rotary_emb(key, *rotary_emb)
 
+        # print(f"Check Key Shape thereee: {key.shape}")
+        
         # I2V task
         hidden_states_img = None
         if encoder_hidden_states_img is not None:
@@ -139,6 +882,32 @@ class WanAttnProcessor:
             hidden_states_img = hidden_states_img.flatten(2, 3)
             hidden_states_img = hidden_states_img.type_as(query)
 
+        # print(f"Check Key Shape: {query.shape}; Value Shape: {key.shape}")
+        # if query.shape == key.shape:
+        #     print(f"HaHa")
+        
+        # 这里回头需要验证下，收集的key是否需要有位置编码
+        if os.getenv("COLLECTKVINFO", "0") == "1":
+            # 这里是为了只保存self attention，而不是cross attention
+            if query.shape == key.shape:
+                assert query.shape == value.shape
+                save_dir, kvinfo_dir = _get_kvinfo_save_dir()
+                cond_tag = "cond" if is_cond else "uncond"
+                # _maybe_save_kv_tensor(key, save_dir, "key", timestep_idx, block_idx, cond_tag, kvinfo_dir)
+                # _maybe_save_kv_tensor(value, save_dir, "value", timestep_idx, block_idx, cond_tag, kvinfo_dir)
+                _maybe_save_kv_tensor2(key, save_dir, "key", timestep_idx, block_idx, cond_tag, kvinfo_dir)
+                _maybe_save_kv_tensor2(value, save_dir, "value", timestep_idx, block_idx, cond_tag, kvinfo_dir)
+
+        if query.shape == key.shape:
+            _maybe_save_attnscore_heatmaps(
+                query,
+                key,
+                timestep_idx=timestep_idx,
+                block_idx=block_idx,
+                is_cond=is_cond,
+                tokens_per_frame=tokens_per_frame,
+            )
+        
         hidden_states = dispatch_attention_fn(
             query,
             key,
@@ -271,10 +1040,27 @@ class WanAttention(torch.nn.Module, AttentionModuleMixin):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         rotary_emb: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        timestep_idx = -1,
+        block_idx = -1,
+        is_cond = True,
+        tokens_per_frame: Optional[int] = None,
         **kwargs,
     ) -> torch.Tensor:
-        return self.processor(self, hidden_states, encoder_hidden_states, attention_mask, rotary_emb, **kwargs)
-
+        if os.getenv("COLLECTKVINFO", "0") == "0" and os.getenv("COLLECTATTNSCORE", "0") == "0":
+            return self.processor(self, hidden_states, encoder_hidden_states, attention_mask, rotary_emb, **kwargs)
+        else:
+            return self.processor(
+                self,
+                hidden_states,
+                encoder_hidden_states,
+                attention_mask,
+                rotary_emb,
+                timestep_idx,
+                block_idx,
+                is_cond,
+                tokens_per_frame,
+                **kwargs,
+            )
 
 class WanImageEmbedding(torch.nn.Module):
     def __init__(self, in_features: int, out_features: int, pos_embed_seq_len=None):
@@ -460,6 +1246,10 @@ class WanTransformerBlock(nn.Module):
         encoder_hidden_states: torch.Tensor,
         temb: torch.Tensor,
         rotary_emb: torch.Tensor,
+        timestep_idx = -1,
+        block_idx = -1,
+        is_cond = True,
+        tokens_per_frame: Optional[int] = None,
     ) -> torch.Tensor:
         if temb.ndim == 4:
             # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
@@ -480,8 +1270,27 @@ class WanTransformerBlock(nn.Module):
             ).chunk(6, dim=1)
 
         # 1. Self-attention
+        # print(f"Check Hidden States Shape in WanTransformerBlock: {hidden_states.shape}")
         norm_hidden_states = (self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
-        attn_output = self.attn1(norm_hidden_states, None, None, rotary_emb)
+        if os.getenv("COLLECTKVINFO", "0") == "1":
+            save_dir, kvinfo_dir = _get_kvinfo_save_dir()
+            cond_tag = "cond" if is_cond else "uncond"
+            _maybe_save_kv_tensor2(
+                norm_hidden_states, save_dir, "hiddenstates", timestep_idx, block_idx, cond_tag, kvinfo_dir
+            )
+        if os.getenv("COLLECTKVINFO", "0") == "0" and os.getenv("COLLECTATTNSCORE", "0") == "0":
+            attn_output = self.attn1(norm_hidden_states, None, None, rotary_emb)
+        else:
+            attn_output = self.attn1(
+                norm_hidden_states,
+                None,
+                None,
+                rotary_emb,
+                timestep_idx,
+                block_idx,
+                is_cond,
+                tokens_per_frame=tokens_per_frame,
+            )
         hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
 
         # 2. Cross-attention
@@ -626,6 +1435,8 @@ class WanTransformer3DModel(
         encoder_hidden_states_image: Optional[torch.Tensor] = None,
         return_dict: bool = True,
         attention_kwargs: Optional[Dict[str, Any]] = None,
+        timestep_idx = -1,
+        is_cond = True,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         if attention_kwargs is not None:
             attention_kwargs = attention_kwargs.copy()
@@ -649,6 +1460,17 @@ class WanTransformer3DModel(
         post_patch_width = width // p_w
 
         rotary_emb = self.rope(hidden_states)
+        
+        # cos, sin = rotary_emb
+        # torch.save(
+        #     cos.detach().cpu(),
+        #     f"/home/lyz/VideoGenerator/xDiT_self/debug/rope/rope_cos_total.pt",
+        # )
+        # torch.save(
+        #     sin.detach().cpu(),
+        #     f"/home/lyz/VideoGenerator/xDiT_self/debug/rope/rope_sin_total.pt",
+        # )
+        # assert 0
 
         hidden_states = self.patch_embedding(hidden_states)
         hidden_states = hidden_states.flatten(2).transpose(1, 2)
@@ -680,9 +1502,25 @@ class WanTransformer3DModel(
                     block, hidden_states, encoder_hidden_states, timestep_proj, rotary_emb
                 )
         else:
-            for block in self.blocks:
-                hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
-
+            # print(f"Check Hidden States Shape: {hidden_states.shape}; Rotary Emb Shape[0]: {rotary_emb[0].shape}; Rotary Emb Shape[1]: {rotary_emb[1].shape}")
+            tokens_per_frame = post_patch_height * post_patch_width
+            if os.getenv("COLLECTKVINFO", "0") == "0" and os.getenv("COLLECTATTNSCORE", "0") == "0":
+                for block in self.blocks:
+                    hidden_states = block(hidden_states, encoder_hidden_states, timestep_proj, rotary_emb)
+            else:
+                assert timestep_idx != -1
+                for block_idx, block in enumerate(self.blocks):
+                    hidden_states = block(
+                        hidden_states,
+                        encoder_hidden_states,
+                        timestep_proj,
+                        rotary_emb,
+                        timestep_idx,
+                        block_idx,
+                        is_cond,
+                        tokens_per_frame=tokens_per_frame,
+                    )
+            
         # 5. Output norm, projection & unpatchify
         if temb.ndim == 3:
             # batch_size, seq_len, inner_dim (wan 2.2 ti2v)

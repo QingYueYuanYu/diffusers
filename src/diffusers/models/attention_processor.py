@@ -3118,7 +3118,7 @@ class StableAudioAttnProcessor2_0:
 
         return hidden_states
 
-
+# 这里只替换的是self_attention，没有cross_attention
 class HunyuanAttnProcessor2_0:
     r"""
     Processor for implementing scaled dot-product attention (enabled by default if you're using PyTorch 2.0). This is
