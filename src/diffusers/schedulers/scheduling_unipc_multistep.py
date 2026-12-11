@@ -276,19 +276,39 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         self.last_sample = None
         self._step_index = None
         self._begin_index = None
-        # 添加distributed的信息
-        if torch.distributed.get_world_size() > 1:
-            world_size = torch.distributed.get_world_size()
-            # 落下一个 this_order
-            self.model_outputs_patches = [[None] * solver_order for i in range(world_size)] # 1
-            self.timestep_list_patches = [[None] * solver_order for i in range(world_size)] # 1
-            self.lower_order_nums_patches = [0 for i in range(world_size)] # 1
-            self.disable_corrector_patches = [disable_corrector for i in range(world_size)]
-            self.solver_p_patches = [solver_p for i in range(world_size)]
-            self.last_sample_patches = [None for i in range(world_size)] # 1
-            self._step_index_patches = [None for i in range(world_size)] # 1
-            self._begin_index_patches = [None for i in range(world_size)]
+        self.this_order = None
+        self._reset_pipeline_patch_state(0)
         self.sigmas = self.sigmas.to("cpu")  # to avoid too much CPU/GPU communication
+
+    def _reset_pipeline_patch_state(self, num_patches: int = 0) -> None:
+        solver_order = self.config.solver_order
+        self._num_pipeline_patches = num_patches
+        self.model_outputs_patches = [[None] * solver_order for _ in range(num_patches)]
+        self.timestep_list_patches = [[None] * solver_order for _ in range(num_patches)]
+        self.lower_order_nums_patches = [0 for _ in range(num_patches)]
+        self.disable_corrector_patches = [list(self.disable_corrector) for _ in range(num_patches)]
+        self.solver_p_patches = [self.solver_p for _ in range(num_patches)]
+        self.last_sample_patches = [None for _ in range(num_patches)]
+        self._step_index_patches = [None for _ in range(num_patches)]
+        self._begin_index_patches = [self._begin_index for _ in range(num_patches)]
+        self.this_order_patches = [None for _ in range(num_patches)]
+
+    def _ensure_pipeline_patch_capacity(self, num_patches: int) -> None:
+        if num_patches <= len(self.model_outputs_patches):
+            return
+        solver_order = self.config.solver_order
+        extra = num_patches - len(self.model_outputs_patches)
+        for _ in range(extra):
+            self.model_outputs_patches.append([None] * solver_order)
+            self.timestep_list_patches.append([None] * solver_order)
+            self.lower_order_nums_patches.append(0)
+            self.disable_corrector_patches.append(list(self.disable_corrector))
+            self.solver_p_patches.append(self.solver_p)
+            self.last_sample_patches.append(None)
+            self._step_index_patches.append(None)
+            self._begin_index_patches.append(self._begin_index)
+            self.this_order_patches.append(None)
+        self._num_pipeline_patches = num_patches
 
     @property
     def step_index(self) -> Optional[int]:
@@ -434,27 +454,20 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         self.model_outputs = [
             None,
         ] * self.config.solver_order
+        self.timestep_list = [
+            None,
+        ] * self.config.solver_order
         self.lower_order_nums = 0
         self.last_sample = None
+        self.this_order = None
         if self.solver_p:
             self.solver_p.set_timesteps(self.num_inference_steps, device=device)
-            # 这里是自己添加的，先看下是否有这个solver
-            assert 0 
 
         # add an index counter for schedulers that allow duplicated timesteps
         self._step_index = None
         self._begin_index = None
         self.sigmas = self.sigmas.to("cpu")  # to avoid too much CPU/GPU communication
-        
-        if torch.distributed.get_world_size() > 1:
-            world_size = torch.distributed.get_world_size()
-            self.model_outputs_patches = [[
-                None,
-            ] * self.config.solver_order for i in range(world_size)]
-            self.lower_order_nums_patches = [0 for i in range(world_size)]
-            self.last_sample_patches = [None for i in range(world_size)]
-            self._step_index_patches = [None for i in range(world_size)]
-            self.this_order_patches = [None for i in range(world_size)]
+        self._reset_pipeline_patch_state(0)
         
 
     # Copied from diffusers.schedulers.scheduling_ddpm.DDPMScheduler._threshold_sample
@@ -1007,8 +1020,9 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
         m0 = model_output_list[-1]
         x = sample
 
-        if self.solver_p:
-            x_t = self.solver_p.step(model_output, s0, x).prev_sample
+        solver_p = self.solver_p_patches[patch_idx] if patch_idx < len(self.solver_p_patches) else self.solver_p
+        if solver_p:
+            x_t = solver_p.step(model_output, s0, x).prev_sample
             return x_t
 
         sigma_t, sigma_s0 = self.sigmas[self._step_index_patches[patch_idx] + 1], self.sigmas[self._step_index_patches[patch_idx]]
@@ -1431,7 +1445,7 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
                 timestep = timestep.to(self.timesteps.device)
             self._step_index_patches[patch_idx] = self.index_for_timestep(timestep)
         else:
-            self._step_index_patches[patch_idx] = self._begin_index[patch_idx]
+            self._step_index_patches[patch_idx] = self._begin_index_patches[patch_idx]
 
     def step(
         self,
@@ -1516,110 +1530,117 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
 
         return SchedulerOutput(prev_sample=prev_sample)
 
+    @staticmethod
+    def _add_patch_overlap(patches: List[torch.Tensor], overlap_num: int, dim: int) -> List[torch.Tensor]:
+        if overlap_num <= 0 or len(patches) <= 1:
+            return patches
+        assert dim == 2, f"Overlap is only supported along dim=2, got dim={dim}"
+        overlapped_patches = []
+        num_patches = len(patches)
+        for i in range(num_patches):
+            parts = []
+            if i > 0:
+                if patches[i - 1].shape[2] < overlap_num:
+                    raise ValueError(
+                        f"overlap_num ({overlap_num}) exceeds patch {i - 1} length ({patches[i - 1].shape[2]})"
+                    )
+                parts.append(patches[i - 1][:, :, -overlap_num:])
+            parts.append(patches[i])
+            if i < num_patches - 1:
+                if patches[i + 1].shape[2] < overlap_num:
+                    raise ValueError(
+                        f"overlap_num ({overlap_num}) exceeds patch {i + 1} length ({patches[i + 1].shape[2]})"
+                    )
+                parts.append(patches[i + 1][:, :, :overlap_num])
+            overlapped_patches.append(torch.cat(parts, dim=2))
+        return overlapped_patches
+
+    @staticmethod
+    def _strip_patch_overlap(patches: List[torch.Tensor], overlap_num: int, dim: int) -> List[torch.Tensor]:
+        if overlap_num <= 0 or len(patches) <= 1:
+            return patches
+        assert dim == 2, f"Overlap is only supported along dim=2, got dim={dim}"
+        num_patches = len(patches)
+        return [
+            patch[
+                :,
+                :,
+                overlap_num if i > 0 else 0 : -overlap_num if i < num_patches - 1 else None,
+            ]
+            for i, patch in enumerate(patches)
+        ]
+
     def syncinfo2asyncinfo(self, split_size_patches, dim=2, overlap_num=0):
-        # self.model_outputs_patches = [[None] * solver_order for i in range(world_size)] # 1
-        # self.timestep_list_patches = [[None] * solver_order for i in range(world_size)] # 1
-        # self.lower_order_nums_patches = [0 for i in range(world_size)] # 1
-        # self.disable_corrector_patches = [disable_corrector for i in range(world_size)]
-        # self.solver_p_patches = [solver_p for i in range(world_size)]
-        # self.last_sample_patches = [None for i in range(world_size)] # 1
-        # self._step_index_patches = [None for i in range(world_size)] # 1
-        # self._begin_index_patches = [None for i in range(world_size)]
-        assert torch.distributed.get_world_size() == len(split_size_patches)
-        world_size = torch.distributed.get_world_size()
-        for patch_idx in range(world_size):
+        num_patches = len(split_size_patches)
+        if num_patches <= 0:
+            raise ValueError("split_size_patches must be non-empty")
+
+        self._reset_pipeline_patch_state(num_patches)
+        for patch_idx in range(num_patches):
             self._step_index_patches[patch_idx] = self._step_index
             self.this_order_patches[patch_idx] = self.this_order
-            self.timestep_list_patches[patch_idx] = self.timestep_list
-            self.this_order_patches[patch_idx] = self.this_order
+            self.timestep_list_patches[patch_idx] = list(self.timestep_list)
             self.lower_order_nums_patches[patch_idx] = self.lower_order_nums
-        
-        self.last_sample_patches = list(torch.split(self.last_sample, split_size_patches, dim))
-        
-        if overlap_num != 0:
-            # 这里暂时假设拼接的维度是2, 方便处理
-            assert dim == 2
-            self.last_sample_patches = [
-                torch.cat([
-                    self.last_sample_patches[i-1][:, :, -overlap_num: ] if i>0 else [],
-                    self.last_sample_patches[i],
-                    self.last_sample_patches[i+1][:, :, :overlap_num] if i<len(self.last_sample_patches)-1 else []
-                ], dim=2)
-                for i in range(len(self.last_sample_patches))
-            ]
-            
+
+        if self.last_sample is not None:
+            last_sample_patches = list(torch.split(self.last_sample, split_size_patches, dim))
+            self.last_sample_patches = self._add_patch_overlap(last_sample_patches, overlap_num, dim)
+        else:
+            self.last_sample_patches = [None for _ in range(num_patches)]
+
         for order_idx in range(self.config.solver_order):
-            model_output = torch.split(self.model_outputs[order_idx], split_size_patches, dim)
-            
-            if overlap_num != 0:
-                assert dim == 2
-                model_output = [
-                    torch.cat([
-                        model_output[i-1][:, :, -overlap_num: ] if i>0 else [],
-                        model_output[i],
-                        model_output[i+1][:, :, :overlap_num] if i<len(model_output)-1 else []
-                    ], dim=2)
-                    for i in range(len(model_output))
-                ]
-                
-            for patch_idx in range(world_size):
+            full_output = self.model_outputs[order_idx]
+            if full_output is None:
+                for patch_idx in range(num_patches):
+                    self.model_outputs_patches[patch_idx][order_idx] = None
+                continue
+
+            model_output = list(torch.split(full_output, split_size_patches, dim))
+            model_output = self._add_patch_overlap(model_output, overlap_num, dim)
+            for patch_idx in range(num_patches):
                 self.model_outputs_patches[patch_idx][order_idx] = model_output[patch_idx]
-                
+
     def asyncinfo2syncinfo(self, split_size_patches, dim=2, overlap_num=0):
-        # self.model_outputs_patches = [[None] * solver_order for i in range(world_size)] # 1
-        # self.timestep_list_patches = [[None] * solver_order for i in range(world_size)] # 1
-        # self.lower_order_nums_patches = [0 for i in range(world_size)] # 1
-        # self.disable_corrector_patches = [disable_corrector for i in range(world_size)]
-        # self.solver_p_patches = [solver_p for i in range(world_size)]
-        # self.last_sample_patches = [None for i in range(world_size)] # 1
-        # self._step_index_patches = [None for i in range(world_size)] # 1
-        # self._begin_index_patches = [None for i in range(world_size)]
-        assert torch.distributed.get_world_size() == len(split_size_patches)
-        world_size = torch.distributed.get_world_size()
-        
-        # 稍微检查一下
-        for patch_idx in range(world_size-1):
-            assert self._step_index_patches[patch_idx] == self._step_index_patches[patch_idx+1]
-            assert self.this_order_patches[patch_idx] == self.this_order_patches[patch_idx+1]
-            assert self.timestep_list_patches[patch_idx] == self.timestep_list_patches[patch_idx+1]
-            assert self.this_order_patches[patch_idx] == self.this_order_patches[patch_idx+1]
-            assert self.lower_order_nums_patches[patch_idx] == self.lower_order_nums_patches[patch_idx+1]
-        
+        num_patches = len(split_size_patches)
+        if num_patches <= 0:
+            raise ValueError("split_size_patches must be non-empty")
+        assert len(self._step_index_patches) >= num_patches, (
+            f"Expected at least {num_patches} patch scheduler states, got {len(self._step_index_patches)}"
+        )
+
+        for patch_idx in range(num_patches - 1):
+            assert self._step_index_patches[patch_idx] == self._step_index_patches[patch_idx + 1]
+            assert self.this_order_patches[patch_idx] == self.this_order_patches[patch_idx + 1]
+            assert self.timestep_list_patches[patch_idx] == self.timestep_list_patches[patch_idx + 1]
+            assert self.lower_order_nums_patches[patch_idx] == self.lower_order_nums_patches[patch_idx + 1]
+
         self._step_index = self._step_index_patches[0]
         self.this_order = self.this_order_patches[0]
-        self.timestep_list = self.timestep_list_patches[0]
-        self.this_order = self.this_order_patches[0]
+        self.timestep_list = list(self.timestep_list_patches[0])
         self.lower_order_nums = self.lower_order_nums_patches[0]
-        
-        # self.last_sample_patches = list(torch.split(self.last_sample, split_size_patches, dim))
-        # print(f"Check Last Sample Shape: {self.last_sample.shape}; Type: {type(self.last_sample)}")
-        # print(f"Check Last Sample Patches Length: {len(self.last_sample_patches)}; Type: {type(self.last_sample_patches)}")
-        if overlap_num > 0:
-            # 恢复不带overlap的latents结果
-            # recovered_patch_latents = [
-            #     overlapped_latents[:, :, (get_runtime_state().latents_frame_overlap_num if i>0 else 0) : (get_runtime_state().latents_frame_overlap_num if i>0 else 0) + get_runtime_state().pp_patches_frame[i]]
-            #     for i, overlapped_latents in enumerate(patch_latents)
-            # ]
-            assert dim == 2
-            self.last_sample_patches = [
-                overlapped_sample[:, :, overlap_num if i>0 else 0 : -overlap_num if i<len(self.last_sample_patches)-1 else None]
-                for i, overlapped_sample in enumerate(self.last_sample_patches)
-            ]
-        self.last_sample = torch.cat(self.last_sample_patches, dim=dim)
-        # for order_idx in range(self.config.solver_order):
-        #     for patch_idx in range(world_size):
-        #     model_output = torch.split(self.model_outputs[order_idx], split_size_patches, dim)
-        #         self.model_outputs_patches[patch_idx][order_idx] = model_output[patch_idx]
-        if overlap_num > 0:
-            for order_idx in range(self.config.solver_order):
-                for patch_idx in range(world_size):
-                    self.model_outputs_patches[patch_idx][order_idx] = self.model_outputs_patches[patch_idx][order_idx][:, :, overlap_num if patch_idx>0 else 0: -overlap_num if patch_idx<len(self.last_sample_patches)-1 else None]
-        
+
+        last_patches = self.last_sample_patches[:num_patches]
+        if all(patch is None for patch in last_patches):
+            self.last_sample = None
+        else:
+            assert all(patch is not None for patch in last_patches), (
+                "Inconsistent last_sample_patches state during async->sync handoff"
+            )
+            last_patches = self._strip_patch_overlap(last_patches, overlap_num, dim)
+            self.last_sample = torch.cat(last_patches, dim=dim)
+
         for order_idx in range(self.config.solver_order):
             patches = [
                 self.model_outputs_patches[patch_idx][order_idx]
-                for patch_idx in range(world_size)
+                for patch_idx in range(num_patches)
             ]
+            if all(patch is None for patch in patches):
+                self.model_outputs[order_idx] = None
+                continue
+            assert all(patch is not None for patch in patches), (
+                f"Inconsistent model_outputs_patches state at order_idx={order_idx} during async->sync handoff"
+            )
+            patches = self._strip_patch_overlap(patches, overlap_num, dim)
             self.model_outputs[order_idx] = torch.cat(patches, dim=dim)
 
         
@@ -1668,9 +1689,10 @@ class UniPCMultistepScheduler(SchedulerMixin, ConfigMixin):
             raise ValueError(
                 "Number of inference steps is 'None', you need to run 'set_timesteps' after creating the scheduler"
             )
+        if patch_idx < 0:
+            raise ValueError(f"patch_idx must be >= 0, got {patch_idx}")
+        self._ensure_pipeline_patch_capacity(patch_idx + 1)
 
-        # if self.step_index is None:
-        #     self._init_step_index(timestep)
         if self._step_index_patches[patch_idx] is None:
             self._init_step_index_pipeline(timestep, patch_idx)
 
